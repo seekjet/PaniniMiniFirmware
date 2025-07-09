@@ -1,0 +1,64 @@
+#include <nordic/nrf52805_caaa.dtsi>
+#include "nrf52805-pinctrl.dtsi"
+#include <zephyr/dt-bindings/input/input-event-codes.h>
+
+/ {
+    model = "Ryan Fanstel Board Implementation";
+    compatible = "nordic,nrf52-dk-nrf52905";
+    chosen {
+        zephyr,console = &uart0;
+        zephyr,shell-uart = &uart0;
+        zephyr,uart-mcumgr = &uart0;
+        zephyr,bt-mon-uart = &uart0;
+        zephyr,bt-c2h-uart = &uart0;
+        zephyr,sram = &sram0;
+        zephyr,flash = &flash0;
+        zephyr,code-partition = &slot0_partition;
+    };
+    leds {
+        compatible = "gpio-leds";
+        led0: led_0 {
+            gpios = <&gpio0 20 GPIO_ACTIVE_LOW>;
+            label = "Red LED 0";
+        };
+    };
+    aliases {
+        led0 = &led0;
+        bootloader-led0 = &led0;
+        mcuboot-led0 = &led0;
+        watchdog0 = &wdt0;
+    };
+};
+&uart0 {
+    compatible = "nordic,nrf-uarte";
+    status = "okay";
+    current-speed = <115200>;
+    pinctrl-0 = <&uart0_default>;
+    pinctrl-1 = <&uart0_sleep>;
+    pinctrl-names = "default", "sleep";
+};
+&flash0 {
+    partitions {
+        compatible = "fixed-partitions";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        boot_partition: partition@0 {
+            label = "mcuboot";
+            reg = <0x00000000 0xc000>;
+        };
+        slot0_partition: partition@c000 {
+            label = "image-0";
+            reg = <0x0000C000 0xe000>;
+        };
+        slot1_partition: partition@1a000 {
+            label = "image-1";
+            reg = <0x001a000 0xe000>;
+        };
+        storage_partition: partition@28000 {
+            label = "storage";
+            reg = <0x00028000 0x00008000>;
+        };
+    };
+};
+
+

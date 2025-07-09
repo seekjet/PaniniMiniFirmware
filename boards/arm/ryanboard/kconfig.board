@@ -1,0 +1,5 @@
+if BOARD_RYANBOARD
+
+config BOARD
+    default "ryanboard"
+endif # BOARD_RYANBOARD
