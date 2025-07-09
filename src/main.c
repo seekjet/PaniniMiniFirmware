@@ -8,6 +8,7 @@
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/logging/log.h>
 #include <nrfx_timer.h>
+#include <hal/nrf_gpio.h>
 
 //to ensure printk or logging actually sends data to uart, ensure uart peripheral has correct pinout in board definitions
 //board definitions are in the zephyr folder in ncs
@@ -33,7 +34,7 @@ static const struct gpio_dt_spec led_3 = GPIO_DT_SPEC_GET(LED3_NODE, gpios);
 const nrfx_timer_t timer_1 = NRFX_TIMER_INSTANCE(1);
 
 int count = 0;
-uint8_t r0 = 0b01010101;
+uint8_t r0 = 0b00000001;
 uint8_t r1 = 0b01010101;
 uint8_t g0 = 0b01010101;
 uint8_t g1 = 0b01010101;
@@ -49,17 +50,21 @@ uint8_t bitInd = 0;
 //bcm (binary code modulated) led signals as no access to PWM hardware
 //change r0,r1,g0,g1,b0,b1 to change desired rgb colors
 void timer_1_isr(struct k_timer *timer_id) {
-    gpio_pin_set_dt(&led_1, 1);
+    
+    nrf_gpio_pin_set(4);
     count++;
     if (count == 1<<bitInd) {
         bitInd++;
         if (bitInd >=8) bitInd = 0;
-        gpio_pin_set_dt(&led_0, (r0 >> bitInd) & 1);
-        gpio_pin_set_dt(&led_2, (g0 >> bitInd) & 1);
-        gpio_pin_set_dt(&led_3, (b0 >> bitInd) & 1);
+        if ((r0 >> bitInd) & 1) nrf_gpio_pin_set(20);
+        else nrf_gpio_pin_clear(20);
+        if ((g0 >> bitInd) & 1) nrf_gpio_pin_set(14);
+        else nrf_gpio_pin_clear(14);
+        if ((b0 >> bitInd) & 1) nrf_gpio_pin_set(5);
+        else nrf_gpio_pin_clear(5);
         count = 0;
     }
-    gpio_pin_set_dt(&led_1, 0);
+    nrf_gpio_pin_clear(4);
 }
 
 
@@ -116,7 +121,7 @@ int main(void) {
     }
     IRQ_DIRECT_CONNECT(TIMER1_IRQn, 0, nrfx_timer_1_irq_handler, 0);
     irq_enable(TIMER1_IRQn);
-    uint32_t time_ticks = nrfx_timer_us_to_ticks(&timer_1, 50);
+    uint32_t time_ticks = nrfx_timer_us_to_ticks(&timer_1, 32);
     nrfx_timer_extended_compare(
             &timer_1, 
             NRF_TIMER_CC_CHANNEL0, 
