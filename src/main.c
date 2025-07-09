@@ -1,3 +1,5 @@
+#include "hal/nrf_timer.h"
+#include "zephyr/irq.h"
 #include <stdio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/gpio.h>
@@ -25,19 +27,35 @@ static const struct gpio_dt_spec led_1 = GPIO_DT_SPEC_GET(LED1_NODE, gpios);
 static const struct gpio_dt_spec led_2 = GPIO_DT_SPEC_GET(LED2_NODE, gpios);
 #define LED3_NODE DT_ALIAS(led3)
 static const struct gpio_dt_spec led_3 = GPIO_DT_SPEC_GET(LED3_NODE, gpios);
+
+
+//using timer 0 causes zephyr to hard fault, use instanct 1 instead
+const nrfx_timer_t timer_1 = NRFX_TIMER_INSTANCE(1);
+
 int count = 0;
-bool led_state = false;
-uint8_t value = 0b00000001;
+uint8_t r0 = 0b01010101;
+uint8_t r1 = 0b01010101;
+uint8_t g0 = 0b01010101;
+uint8_t g1 = 0b01010101;
+uint8_t b0 = 0b01010101;
+uint8_t b1 = 0b01010101;
+bool r0_state = false;
+bool r1_state = false;
+bool g0_state = false;
+bool g1_state = false;
+bool b0_state = false;
+bool b1_state = false;
 uint8_t bitInd = 0;
-void led_timer_expiry_function(struct k_timer *timer_id) {
+void timer_1_isr(struct k_timer *timer_id) {
     gpio_pin_set_dt(&led_1, 1);
     count++;
     if (count == 1<<bitInd) {
-        led_state = (value >> bitInd) & 1;
-        gpio_pin_set_dt(&led_0, led_state);
-        count = 0;
         bitInd++;
-        if (bitInd >=6) bitInd = 0;
+        if (bitInd >=8) bitInd = 0;
+        gpio_pin_set_dt(&led_0, (r0 >> bitInd) & 1);
+        gpio_pin_set_dt(&led_2, (g0 >> bitInd) & 1);
+        gpio_pin_set_dt(&led_3, (b0 >> bitInd) & 1);
+        count = 0;
     }
     gpio_pin_set_dt(&led_1, 0);
 }
@@ -79,9 +97,31 @@ int main(void) {
     if (ret < 0) {
         return 0;
     }
-    k_timer_init(&led_timer, led_timer_expiry_function, NULL);
-    k_timer_start(&led_timer, K_USEC(80), K_USEC(80));
-    /*
+    if (!gpio_is_ready_dt(&led_2)) {
+        return 0;
+    }
+    ret = gpio_pin_configure_dt(&led_2, GPIO_OUTPUT_ACTIVE);
+    if (ret < 0) {
+        return 0;
+    }
+    nrfx_timer_config_t timer_1_conf = NRFX_TIMER_DEFAULT_CONFIG(1000000);
+    timer_1_conf.bit_width = NRF_TIMER_BIT_WIDTH_32;
+    LOG_INF("about to use timer");
+    k_msleep(1);
+    ret = nrfx_timer_init(&timer_1, &timer_1_conf, timer_1_isr);
+    if (ret) {
+        LOG_ERR("error initialising timer 1: %d", ret);
+    }
+    IRQ_DIRECT_CONNECT(TIMER1_IRQn, 0, nrfx_timer_1_irq_handler, 0);
+    uint32_t time_ticks = nrfx_timer_us_to_ticks(&timer_1, 50);
+    nrfx_timer_extended_compare(
+            &timer_1, 
+            NRF_TIMER_CC_CHANNEL0, 
+            time_ticks, 
+            NRF_TIMER_SHORT_COMPARE0_CLEAR_MASK, 
+            true
+            );
+    nrfx_timer_enable(&timer_1);
     int err = bt_enable(NULL);
     if (err) {
         LOG_ERR("Bluetooth init failed (err %d)", err);
@@ -94,7 +134,6 @@ int main(void) {
             scan_response, 
             ARRAY_SIZE(scan_response)
             );
-            */
     while (1) {
         LOG_INF("count: %d", count);
         k_msleep(1000);
