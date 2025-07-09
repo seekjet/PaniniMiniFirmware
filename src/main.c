@@ -46,6 +46,8 @@ bool g1_state = false;
 bool b0_state = false;
 bool b1_state = false;
 uint8_t bitInd = 0;
+//bcm (binary code modulated) led signals as no access to PWM hardware
+//change r0,r1,g0,g1,b0,b1 to change desired rgb colors
 void timer_1_isr(struct k_timer *timer_id) {
     gpio_pin_set_dt(&led_1, 1);
     count++;
@@ -113,6 +115,7 @@ int main(void) {
         LOG_ERR("error initialising timer 1: %d", ret);
     }
     IRQ_DIRECT_CONNECT(TIMER1_IRQn, 0, nrfx_timer_1_irq_handler, 0);
+    irq_enable(TIMER1_IRQn);
     uint32_t time_ticks = nrfx_timer_us_to_ticks(&timer_1, 50);
     nrfx_timer_extended_compare(
             &timer_1, 
