@@ -6,6 +6,7 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gap.h>
 #include <zephyr/bluetooth/uuid.h>
+#include <zephyr/bluetooth/conn.h>
 #include <zephyr/logging/log.h>
 #include <nrfx_timer.h>
 #include <hal/nrf_gpio.h>
@@ -30,10 +31,10 @@ static const struct gpio_dt_spec led_2 = GPIO_DT_SPEC_GET(LED2_NODE, gpios);
 static const struct gpio_dt_spec led_3 = GPIO_DT_SPEC_GET(LED3_NODE, gpios);
 
 
-//using timer 0 causes zephyr to hard fault, use instanct 1 instead
+//using timer 0 causes zephyr to hard fault, use instance 1 instead
 const nrfx_timer_t timer_1 = NRFX_TIMER_INSTANCE(1);
 
-int count = 0;
+static int count = 0;
 uint8_t r0 = 0b11111110;
 uint8_t r1 = 0b01010101;
 uint8_t g0 = 0b01010101;
@@ -48,62 +49,41 @@ bool b0_state = false;
 bool b1_state = false;
 uint8_t bitInd = 0;
 uint32_t gpio_val = 0;
-NRF_GPIO_Type *gpio0 = NULL; //initialised in main
+NRF_GPIO_Type *gpio0 = (NRF_GPIO_Type *)(0x50000000); //register address of gpio port
 uint32_t r0_pin = 20;
 uint32_t g0_pin = 14;
 uint32_t b0_pin = 5;
-//bcm (binary code modulated) led signals as no access to PWM hardware
+uint32_t bitClearMask = 0b11111111111011111011111111011111;
+uint32_t debug_pin = 4;
+//uint32_t bitClearMask = ~((1<<r0_pin) | (1<<g0_pin) | (1<<b0_pin));
+     
+//bcm (binary code modulated) led signals as we have no access to PWM hardware
 //change r0,r1,g0,g1,b0,b1 to change desired rgb colors
-//optimised for SPEED
-uint32_t clearMask = 0;
+//optimised for SPEED to not bog down cpu or bother BLE
+//sitting at a quick 1.26us for execution time when gpio state changes
 void timer_1_isr(struct k_timer *timer_id) {
-    //nrf_gpio_pin_set(4); //debug
+    gpio0->OUT |= (1<<debug_pin); //debug
     count++; //count every tick
-    if (count == 1<<bitInd) { //only do anything if we have waited enough for this bit index (ie 1 tick for bit 0, 2 for 1, 4 for 2, 8 for 3, etc..)
+    if (count >= 1<<bitInd) { //only do anything if we have waited enough for this bit index (ie 1 tick for bit 0, 2 for 1, 4 for 2, 8 for 3, etc..)
         bitInd++; //move to next bit index
         if (bitInd >=8) bitInd = 0;
-        NRFX_CRITICAL_SECTION_ENTER(); //to not screw over other peripherals, other gpio changes must not be overwritten by the change in led states
-        gpio_val = (nrf_gpio_port_out_read(gpio0) & clearMask) //read current vals and clear off leds
+        gpio0->OUT = (gpio0->OUT & bitClearMask) //read current vals and clear off leds
             | (((r0>>bitInd)&1)<<r0_pin) //or in bit for red led for this bit index
             | (((g0>>bitInd)&1)<<g0_pin) //or in bit for green led for this bit index
             | (((b0>>bitInd)&1)<<b0_pin);//or in bit for blue led for this bit index
-        nrf_gpio_port_out_write(gpio0, gpio_val); //set the gpio bits 
-        NRFX_CRITICAL_SECTION_EXIT(); //allow other peripherals and interrupts to continue
         count = 0; //reset our count
     }
-    //nrf_gpio_pin_clear(4); //debug
+    gpio0->OUT &= ~(1<<debug_pin);
 }
 
 
 
-
-
-
-
-#define DEVICE_NAME CONFIG_BT_DEVICE_NAME
-#define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
-
-static const struct bt_data advertisement[] = {
-    BT_DATA_BYTES(BT_DATA_FLAGS, (
-                BT_LE_AD_NO_BREDR |
-                BT_LE_AD_GENERAL)),
-    BT_DATA(BT_DATA_NAME_COMPLETE, DEVICE_NAME, DEVICE_NAME_LEN),
-};
-static unsigned char url_data[] = {0x17, '/', '/', 's', 't', 'a', 'r', '-', 't', 'e', 'k', '.', 'c', 'o', 'm', '.', 'a', 'u'};
-static const struct bt_data scan_response[] = {
-    BT_DATA(BT_DATA_URI, url_data, sizeof(url_data))
-};
-struct k_timer led_timer;
-int main(void) {
+int leds_init() {
     LOG_INF("entry");
-    gpio0 = nrf_gpio_pin_port_decode(&r0_pin);
     LOG_INF("r0 gpio: %p, pin %d", gpio0, r0_pin);
-    gpio0 = nrf_gpio_pin_port_decode(&g0_pin);
     LOG_INF("g0 gpio: %p, pin %d", gpio0, g0_pin);
-    gpio0 = nrf_gpio_pin_port_decode(&b0_pin);
     LOG_INF("b0 gpio: %p, pin %d", gpio0, b0_pin);
-    clearMask = ~((1<<r0_pin) | (1<<g0_pin) | (1<<b0_pin));
-    LOG_INF("clearmask: %x", clearMask);
+    LOG_INF("clearmask: %x", bitClearMask);
     int ret;
     if (!gpio_is_ready_dt(&led_0)) {
         return 0;
@@ -130,11 +110,11 @@ int main(void) {
     timer_1_conf.bit_width = NRF_TIMER_BIT_WIDTH_32;
     LOG_INF("about to use timer");
     k_msleep(1);
-    ret = nrfx_timer_init(&timer_1, &timer_1_conf, timer_1_isr);
+    ret = nrfx_timer_init(&timer_1, &timer_1_conf, (void*)timer_1_isr);
     if (ret) {
         LOG_ERR("error initialising timer 1: %d", ret);
     }
-    IRQ_DIRECT_CONNECT(TIMER1_IRQn, 0, nrfx_timer_1_irq_handler, 0);
+    IRQ_DIRECT_CONNECT(TIMER1_IRQn, 5, nrfx_timer_1_irq_handler, 0);
     irq_enable(TIMER1_IRQn);
     uint32_t time_ticks = nrfx_timer_us_to_ticks(&timer_1, 32);
     nrfx_timer_extended_compare(
@@ -145,20 +125,91 @@ int main(void) {
             true
             );
     nrfx_timer_enable(&timer_1);
-    int err = bt_enable(NULL);
-    if (err) {
-        LOG_ERR("Bluetooth init failed (err %d)", err);
-    }
-    LOG_INF("Bluetooth initialized");
-    err = bt_le_adv_start(
-            BT_LE_ADV_NCONN, 
+    return 0;
+
+}
+
+
+
+#define DEVICE_NAME CONFIG_BT_DEVICE_NAME
+#define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
+
+static const struct bt_data advertisement[] = {
+    BT_DATA_BYTES(BT_DATA_FLAGS, (
+                BT_LE_AD_NO_BREDR |
+                BT_LE_AD_GENERAL)),
+    BT_DATA(BT_DATA_NAME_COMPLETE, DEVICE_NAME, DEVICE_NAME_LEN),
+};
+static unsigned char url_data[] = {0x17, '/', '/', 's', 't', 'a', 'r', '-', 't', 'e', 'k', '.', 'c', 'o', 'm', '.', 'a', 'u'};
+static const struct bt_data scan_response[] = {
+    BT_DATA(BT_DATA_URI, url_data, sizeof(url_data))
+};
+
+
+static const struct bt_le_adv_param adv_param[] = 
+    BT_LE_ADV_PARAM(
+        (BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_IDENTITY),
+        800,
+        801,
+        NULL
+        );
+
+struct k_work *adv_work;
+static void adv_work_handler(struct k_work *work) {
+    int err = bt_le_adv_start(
+            adv_param, 
             advertisement, 
             ARRAY_SIZE(advertisement), 
             scan_response, 
             ARRAY_SIZE(scan_response)
             );
+    if (err) {
+        LOG_ERR("advertising failed to start. err: %d", err);
+        return;
+    }
+    LOG_INF("advertising started");
+    return;
+}
+
+static void advertising_start(void) {
+    k_work_submit(&adv_work);
+}
+static void recycled_cb(void) {
+    nrfx_timer_disable(&timer_1);
+    irq_disable(TIMER1_IRQn);
+    LOG_INF("connection object now available from previous conneciton. Disconnection is complete");
+    //advertising_start();
+    irq_enable(TIMER1_IRQn);
+    nrfx_timer_enable(&timer_1);
+}
+BT_CONN_CB_DEFINE(conn_callbacks) = {
+    .recycled = recycled_cb,
+};
+
+const char custom_bt_addr_str[] = "FF:EE:DD:CC:BB:AA";
+
+int main(void) {
+    bt_addr_le_t addr;
+    int err = bt_id_create(&addr, NULL);
+    if (err) {
+        LOG_ERR("failed to create new bt id. err: %d", err);
+    }
+    err = bt_enable(NULL);
+    if (err) {
+        LOG_ERR("Bluetooth init failed (err %d)", err);
+    }
+    LOG_INF("Bluetooth initialized");
+    err = bt_addr_le_from_str(custom_bt_addr_str, "random", &addr);
+    if (err) {
+        LOG_ERR("failed to set bt address. err: %d", err);
+    }
+    k_work_init(&adv_work, adv_work_handler);
+    advertising_start();
+    leds_init();
     while (1) {
         LOG_INF("count: %d", count);
+        LOG_INF("r0: %02x", r0);
+        LOG_INF("bitInd: %d", bitInd);
         k_msleep(1000);
     }
     return 0;
