@@ -114,7 +114,7 @@ int leds_init() {
     if (ret) {
         LOG_ERR("error initialising timer 1: %d", ret);
     }
-    IRQ_DIRECT_CONNECT(TIMER1_IRQn, 5, nrfx_timer_1_irq_handler, 0);
+    IRQ_DIRECT_CONNECT(TIMER1_IRQn, 4, nrfx_timer_1_irq_handler, 0);
     irq_enable(TIMER1_IRQn);
     uint32_t time_ticks = nrfx_timer_us_to_ticks(&timer_1, 32);
     nrfx_timer_extended_compare(
@@ -154,8 +154,8 @@ static const struct bt_le_adv_param adv_param[] =
         NULL
         );
 
-struct k_work *adv_work;
-static void adv_work_handler(struct k_work *work) {
+static void advertising_start(void) {
+    LOG_INF("starting BT advertisement...");
     int err = bt_le_adv_start(
             adv_param, 
             advertisement, 
@@ -170,17 +170,9 @@ static void adv_work_handler(struct k_work *work) {
     LOG_INF("advertising started");
     return;
 }
-
-static void advertising_start(void) {
-    k_work_submit(&adv_work);
-}
 static void recycled_cb(void) {
-    nrfx_timer_disable(&timer_1);
-    irq_disable(TIMER1_IRQn);
     LOG_INF("connection object now available from previous conneciton. Disconnection is complete");
-    //advertising_start();
-    irq_enable(TIMER1_IRQn);
-    nrfx_timer_enable(&timer_1);
+    advertising_start();
 }
 BT_CONN_CB_DEFINE(conn_callbacks) = {
     .recycled = recycled_cb,
@@ -203,7 +195,6 @@ int main(void) {
     if (err) {
         LOG_ERR("failed to set bt address. err: %d", err);
     }
-    k_work_init(&adv_work, adv_work_handler);
     advertising_start();
     leds_init();
     while (1) {
