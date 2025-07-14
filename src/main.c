@@ -7,9 +7,13 @@
 #include <zephyr/bluetooth/gap.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/gatt.h>
 #include <zephyr/logging/log.h>
 #include <nrfx_timer.h>
 #include <hal/nrf_gpio.h>
+#include <zephyr/fs/fs.h>
+#include <zephyr/fs/littlefs.h>
+#include <zephyr/storage/flash_map.h>
 
 //to ensure printk or logging actually sends data to uart, ensure uart peripheral has correct pinout in board definitions
 //board definitions are in the zephyr folder in ncs
@@ -41,12 +45,6 @@ uint8_t g0 = 0b01010101;
 uint8_t g1 = 0b01010101;
 uint8_t b0 = 0b01010101;
 uint8_t b1 = 0b01010101;
-bool r0_state = false;
-bool r1_state = false;
-bool g0_state = false;
-bool g1_state = false;
-bool b0_state = false;
-bool b1_state = false;
 uint8_t bitInd = 0;
 uint32_t gpio_val = 0;
 NRF_GPIO_Type *gpio0 = (NRF_GPIO_Type *)(0x50000000); //register address of gpio port
@@ -170,17 +168,128 @@ static void advertising_start(void) {
     LOG_INF("advertising started");
     return;
 }
+
+struct bt_conn *active_connection = NULL;
+static void connected_cb(struct bt_conn *conn, uint8_t err) {
+    if (err) {
+        LOG_ERR("bluetooth failed to connect. err: %d", err);
+        return;
+    }
+    LOG_INF("bluetooth connected");
+    active_connection = bt_conn_ref(conn);
+}
+static void le_param_updated_cb(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout) {
+    long connection_interval = interval*1.25;         // in ms
+    uint16_t supervision_timeout = timeout*10;          // in ms
+    LOG_INF("Connection parameters updated: interval %ld ms, latency %d intervals, timeout %d ms", connection_interval, latency, supervision_timeout);
+}
+static void disconnected_cb(struct bt_conn *conn, uint8_t reason) {
+    LOG_INF("bluetooth disconnected. reason: %d", reason);
+    bt_conn_unref(active_connection);
+}
+bool isAdvertising = false;
 static void recycled_cb(void) {
     LOG_INF("connection object now available from previous conneciton. Disconnection is complete");
-    advertising_start();
+    isAdvertising = false;
 }
 BT_CONN_CB_DEFINE(conn_callbacks) = {
+    .connected = connected_cb,
+    .disconnected = disconnected_cb,
     .recycled = recycled_cb,
+    .le_param_updated = le_param_updated_cb,
 };
 
-const char custom_bt_addr_str[] = "FF:EE:DD:CC:BB:AA";
+static ssize_t led_val_changed_cb(
+        struct bt_conn *conn, 
+        const struct bt_gatt_attr *attr, 
+        const void *buf, uint16_t len, 
+        uint16_t offset, 
+        uint8_t flags) {
+    if (len != 3) {
+        LOG_ERR("attr write, incorrect len: %d", len);
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
+    }
+    if (offset != 0) {
+        LOG_ERR("attr write, incorrect offset: %d", offset);
+        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
+    }
+    //set val
+    uint8_t *ptr = (uint8_t *)buf;
+    uint8_t new_r0 = ptr[0];
+    uint8_t new_g0 = ptr[1];
+    uint8_t new_b0 = ptr[2];
+    LOG_INF("setting r0: %d, g0: %d, b0: %d", new_r0, new_g0, new_b0);
+    r0 = new_r0;
+    g0 = new_g0;
+    b0 = new_b0;
+    return len;
+}
+
+#define BT_UUID_MYSERVICE_VAL \
+    BT_UUID_128_ENCODE(0x00001523, 0, 0, 0, 0)
+#define BT_UUID_MYSERVICE BT_UUID_DECLARE_128(BT_UUID_MYSERVICE_VAL)
+
+#define BT_UUID_MYSERVICE_LED_VAL \
+    BT_UUID_128_ENCODE(0x00001524, 0, 0, 0, 0)
+#define BT_UUID_MYSERVICE_LED BT_UUID_DECLARE_128(BT_UUID_MYSERVICE_LED_VAL)
+
+BT_GATT_SERVICE_DEFINE(my_bt_service,
+        BT_GATT_PRIMARY_SERVICE(BT_UUID_MYSERVICE),
+        BT_GATT_CHARACTERISTIC(BT_UUID_MYSERVICE_LED, 
+            BT_GATT_CHRC_WRITE, 
+            BT_GATT_PERM_WRITE, 
+            NULL, 
+            led_val_changed_cb, 
+            NULL
+            ),
+        );
+
+static struct fs_littlefs littlefs_data;
+static struct fs_mount_t lfs_mount_config = {
+    .type = FS_LITTLEFS,
+    .mnt_point = "/lfs",
+    .fs_data = &littlefs_data,
+    .storage_dev = (void *)FLASH_AREA_ID(littlefs_storage),
+};
+
+void format_littlefs_partition(void) {
+    const struct flash_area *fa;
+    int rc = flash_area_open(FLASH_AREA_ID(littlefs_storage), &fa);
+    if (rc < 0) {
+        printk("Failed to open partition for erase: %d\n", rc);
+        return;
+    }
+
+    rc = flash_area_erase(fa, 0, fa->fa_size);
+    if (rc < 0) {
+        printk("Partition erase failed: %d\n", rc);
+    } else {
+        printk("Partition erased (formatted) successfully\n");
+    }
+
+    flash_area_close(fa);
+}
+
+int init_lfs(void)
+{
+    //uncomment this before deployment and test in place
+    //to ensure that formatting will not cause a stack overflow
+    //
+    //format_littlefs_partition(); 
+
+    int rc = fs_mount(&lfs_mount_config);
+    if (rc < 0) {
+        LOG_ERR("LittleFS mount failed: %d\n", rc);
+        return rc;
+    }
+
+    LOG_INF("LittleFS mounted at /lfs\n");
+    return 0;
+}
+
 
 int main(void) {
+    init_lfs();
     bt_addr_le_t addr;
     int err = bt_id_create(&addr, NULL);
     if (err) {
@@ -191,17 +300,13 @@ int main(void) {
         LOG_ERR("Bluetooth init failed (err %d)", err);
     }
     LOG_INF("Bluetooth initialized");
-    err = bt_addr_le_from_str(custom_bt_addr_str, "random", &addr);
-    if (err) {
-        LOG_ERR("failed to set bt address. err: %d", err);
-    }
-    advertising_start();
     leds_init();
     while (1) {
-        LOG_INF("count: %d", count);
-        LOG_INF("r0: %02x", r0);
-        LOG_INF("bitInd: %d", bitInd);
-        k_msleep(1000);
+        if (!isAdvertising) {
+            isAdvertising = true;
+            advertising_start();
+        }
+        k_msleep(100);
     }
     return 0;
 
