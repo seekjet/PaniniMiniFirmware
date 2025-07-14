@@ -109,7 +109,7 @@ int leds_init() {
     LOG_INF("about to use timer");
     k_msleep(1);
     ret = nrfx_timer_init(&timer_1, &timer_1_conf, (void*)timer_1_isr);
-    if (ret) {
+    if (ret != NRFX_SUCCESS) {
         LOG_ERR("error initialising timer 1: %d", ret);
     }
     IRQ_DIRECT_CONNECT(TIMER1_IRQn, 4, nrfx_timer_1_irq_handler, 0);
@@ -287,9 +287,53 @@ int init_lfs(void)
     return 0;
 }
 
+int write_r0_to_file() {
+    struct fs_file_t file;
+    int ret = 0;
+    fs_file_t_init(&file);
+    char path[] = "/lfs/led.txt";
+
+    ret = fs_open(&file, path, (FS_O_WRITE|FS_O_CREATE));
+    if (ret < 0) {
+        LOG_ERR("failed to write %s", path);
+        return ret;
+    }
+    static const ssize_t bytes_len = 1;
+    uint8_t bytes_to_write[bytes_len];
+    bytes_to_write[0] = 0;
+    fs_write(&file, bytes_to_write, bytes_len);
+    fs_close(&file);
+    LOG_INF("wrote %s", path);
+    r0 = bytes_to_write[0];
+    return 0;
+
+}
+int read_r0_from_file() {
+    struct fs_file_t file;
+    int ret = 0;
+    fs_file_t_init(&file);
+    char path[] = "/lfs/led.txt";
+
+    ret = fs_open(&file, path, FS_O_READ);
+    if (ret < 0) {
+        LOG_ERR("failed to read led file, writing new led file...");
+        ret = write_r0_to_file();
+        return ret;
+    }
+    uint8_t buffer;
+    ssize_t bytes_read = fs_read(&file, &buffer, 1);
+    fs_close(&file);
+    LOG_INF("read %d bytes from %s", bytes_read, path);
+    r0 = buffer;
+    LOG_INF("setting r0 to %d", r0);
+    return 0;
+
+}
+
 
 int main(void) {
     init_lfs();
+    read_r0_from_file();
     bt_addr_le_t addr;
     int err = bt_id_create(&addr, NULL);
     if (err) {
