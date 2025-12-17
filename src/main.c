@@ -1,21 +1,10 @@
 #include "hal/nrf_timer.h"
-#include "zephyr/irq.h"
+#include "nrf52805_bitfields.h"
 #include <stdio.h>
-#include <zephyr/kernel.h>
-#include <zephyr/drivers/gpio.h>
-#include <zephyr/bluetooth/bluetooth.h>
-#include <zephyr/bluetooth/gap.h>
-#include <zephyr/bluetooth/uuid.h>
-#include <zephyr/bluetooth/conn.h>
-#include <zephyr/bluetooth/gatt.h>
-#include <zephyr/logging/log.h>
 #include <nrfx_timer.h>
 #include <hal/nrf_gpio.h>
-#include <zephyr/fs/fs.h>
-#include <zephyr/fs/littlefs.h>
-#include <zephyr/storage/flash_map.h>
 
-//to ensure printk or logging actually sends data to uart, ensure uart peripheral has correct pinout in board definitions
+//to ensure //printk or logging actually sends data to uart, ensure uart peripheral has correct pinout in board definitions
 //board definitions are in the zephyr folder in ncs
 //if you intend to copy a board, make sure you not only copy all the board files, change the boards yml file,
 //but ALSO add the board soc option under the socs folder in zephyr
@@ -24,64 +13,155 @@
 //copy the compile_commands.json file from the app folder in build to just the build folder itself
 //the cmake language server should then be able to find the file
 
-LOG_MODULE_REGISTER(main, LOG_LEVEL_DBG);
-#define LED0_NODE DT_ALIAS(led0)
-static const struct gpio_dt_spec led_0 = GPIO_DT_SPEC_GET(LED0_NODE, gpios);
-#define LED1_NODE DT_ALIAS(led1)
-static const struct gpio_dt_spec led_1 = GPIO_DT_SPEC_GET(LED1_NODE, gpios);
-#define LED2_NODE DT_ALIAS(led2)
-static const struct gpio_dt_spec led_2 = GPIO_DT_SPEC_GET(LED2_NODE, gpios);
-#define LED3_NODE DT_ALIAS(led3)
-static const struct gpio_dt_spec led_3 = GPIO_DT_SPEC_GET(LED3_NODE, gpios);
-
-
-//using timer 0 causes zephyr to hard fault, use instance 1 instead
 const nrfx_timer_t timer_1 = NRFX_TIMER_INSTANCE(1);
 
-static int count = 0;
-uint8_t r0 = 0b11111110;
-uint8_t r1 = 0b01010101;
-uint8_t g0 = 0b01010101;
-uint8_t g1 = 0b01010101;
-uint8_t b0 = 0b01010101;
-uint8_t b1 = 0b01010101;
-uint8_t bitInd = 0;
-uint32_t gpio_val = 0;
-NRF_GPIO_Type *gpio0 = (NRF_GPIO_Type *)(0x50000000); //register address of gpio port
 uint32_t r0_pin = 20;
 uint32_t g0_pin = 14;
 uint32_t b0_pin = 5;
-uint32_t bitClearMask = 0b11111111111011111011111111011111;
 uint32_t debug_pin = 4;
-//uint32_t bitClearMask = ~((1<<r0_pin) | (1<<g0_pin) | (1<<b0_pin));
-     
-//bcm (binary code modulated) led signals as we have no access to PWM hardware
-//change r0,r1,g0,g1,b0,b1 to change desired rgb colors
-//optimised for SPEED to not bog down cpu or bother BLE
-//sitting at a quick 1.26us for execution time when gpio state changes
-void timer_1_isr(struct k_timer *timer_id) {
-    gpio0->OUT |= (1<<debug_pin); //debug
-    count++; //count every tick
-    if (count >= 1<<bitInd) { //only do anything if we have waited enough for this bit index (ie 1 tick for bit 0, 2 for 1, 4 for 2, 8 for 3, etc..)
-        bitInd++; //move to next bit index
-        if (bitInd >=8) bitInd = 0;
-        gpio0->OUT = (gpio0->OUT & bitClearMask) //read current vals and clear off leds
-            | (((r0>>bitInd)&1)<<r0_pin) //or in bit for red led for this bit index
-            | (((g0>>bitInd)&1)<<g0_pin) //or in bit for green led for this bit index
-            | (((b0>>bitInd)&1)<<b0_pin);//or in bit for blue led for this bit index
-        count = 0; //reset our count
+
+NRF_GPIO_Type *gpio0 = (NRF_GPIO_Type *)(0x50000000); //register address of gpio port
+//goal-> do no work in isr
+#define COLOR_DEPTH (8)
+struct gpio_plane_s {
+    uint32_t bits_set, bits_clear;
+};
+typedef struct gpio_plane_s gpio_plane_t;
+struct gpio_frame_s {
+    gpio_plane_t planes[COLOR_DEPTH];
+};
+typedef struct gpio_frame_s gpio_frame_t;
+#define FRAME_DATA_QUEUE_BUFFER_SIZE (20)
+struct isr_data_s {
+    gpio_frame_t frame_data_queue_buffer[FRAME_DATA_QUEUE_BUFFER_SIZE];
+    int display_frame_index;
+    int write_frame_index;
+    int plane_tick_count;
+    int plane_index;
+    int plane_tick_alarm;
+    volatile int num_frame_ready; //read and written do by task and isr. disable interrupts before modifying
+} isr_data;
+
+void init_isr_data() {
+    memset(&isr_data.frame_data_queue_buffer, 0, sizeof(isr_data.frame_data_queue_buffer));
+    isr_data.display_frame_index = FRAME_DATA_QUEUE_BUFFER_SIZE-1;
+    isr_data.write_frame_index = 0;
+    isr_data.plane_tick_count = 0;
+    isr_data.plane_index = 0;
+    isr_data.plane_tick_alarm = 1<<((COLOR_DEPTH-1)-isr_data.plane_index);
+    isr_data.num_frame_ready = 0;
+
+}
+void debug_isr_output_byte(uint8_t byte) {
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    for (int i = 7; i >= 0; i--) {
+        if ((byte>>i)&1) {
+            gpio0->OUTSET = (1<<debug_pin); //debug
+            gpio0->OUTSET = (1<<debug_pin); //debug
+            gpio0->OUTSET = (1<<debug_pin); //debug
+        }
+        else {
+            gpio0->OUTCLR = (1<<debug_pin);
+            gpio0->OUTCLR = (1<<debug_pin);
+            gpio0->OUTCLR = (1<<debug_pin);
+        }
+        gpio0->OUTCLR = (1<<debug_pin);
+        gpio0->OUTCLR = (1<<debug_pin);
     }
-    gpio0->OUT &= ~(1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+
+}
+
+/*
+void timer_1_isr(struct k_timer *timer_id) {
+    isr_data.plane_tick_count++;
+    if (isr_data.plane_tick_count < isr_data.plane_tick_alarm)
+        return;
+    isr_data.plane_tick_count = 0;
+    isr_data.plane_index++;
+    if (isr_data.plane_index >= COLOR_DEPTH) {
+        isr_data.plane_index = 0;
+        //move to next frame if available
+        if (isr_data.num_frame_ready) {
+            isr_data.num_frame_ready--;
+            isr_data.display_frame_index++;
+            if (isr_data.display_frame_index >= FRAME_DATA_QUEUE_BUFFER_SIZE)
+                isr_data.display_frame_index = 0;
+        }
+    }
+    isr_data.plane_tick_alarm = 1<<((COLOR_DEPTH-1)-isr_data.plane_index); //most significant plane first
+
+    gpio_plane_t *plane = &(isr_data.frame_data_queue_buffer[isr_data.display_frame_index].planes[isr_data.plane_index]);
+    gpio0->OUTCLR = plane->bits_clear;
+    gpio0->OUTSET = plane->bits_set;
+}
+*/
+
+
+//returns 0 on successful enqueue
+//returns 1 if unable to enqueue
+int enqueue_frame(gpio_frame_t *frame) {
+    //check space free
+    if (!((FRAME_DATA_QUEUE_BUFFER_SIZE-1)-isr_data.num_frame_ready)) 
+        return 1;
+    isr_data.frame_data_queue_buffer[isr_data.write_frame_index] = *frame;
+    isr_data.write_frame_index++;
+    __disable_irq();
+    isr_data.num_frame_ready++;
+    __enable_irq();
+    return 0;
+}
+
+struct rgb_s {
+    uint8_t r, g, b;
+};
+typedef struct rgb_s rgb_t;
+int calc_gpio_frame_from_rgb(rgb_t rgb, gpio_frame_t *frame_buffer) {
+    int plane_idx = 0;
+    //for highest bit to lowest bit
+    int highest_bit_index = (sizeof(rgb.r)*8)-1;
+    for (int bit = highest_bit_index; bit > highest_bit_index - COLOR_DEPTH; bit--) {
+        uint32_t *bits_set = &frame_buffer->planes[plane_idx].bits_set;
+        uint32_t *bits_clear = &frame_buffer->planes[plane_idx].bits_clear;
+        *bits_set = 0;
+        *bits_clear = 0;
+        //remember that leds are active low, so clear is 1 and set is 0
+        if ((rgb.r >> bit) & 1)
+            *bits_clear |= 1<<r0_pin;
+        else
+            *bits_set |= 1<<r0_pin;
+        if ((rgb.g >> bit) & 1)
+            *bits_clear |= 1<<g0_pin;
+        else
+            *bits_set |= 1<<g0_pin;
+        if ((rgb.b >> bit) & 1)
+            *bits_clear |= 1<<b0_pin;
+        else
+            *bits_set |= 1<<b0_pin;
+        //printk("bit plane %d; %08x, %08x\n", plane_idx, *bits_set, *bits_clear);
+        plane_idx++;
+    }
 }
 
 
 
+
+/*
 int leds_init() {
-    LOG_INF("entry");
-    LOG_INF("r0 gpio: %p, pin %d", gpio0, r0_pin);
-    LOG_INF("g0 gpio: %p, pin %d", gpio0, g0_pin);
-    LOG_INF("b0 gpio: %p, pin %d", gpio0, b0_pin);
-    LOG_INF("clearmask: %x", bitClearMask);
+    //printk("entry\n");
+    //printk("r0 gpio: %p, pin %d\n", gpio0, r0_pin);
+    //printk("g0 gpio: %p, pin %d\n", gpio0, g0_pin);
+    //printk("b0 gpio: %p, pin %d\n", gpio0, b0_pin);
     int ret;
     if (!gpio_is_ready_dt(&led_0)) {
         return 0;
@@ -104,9 +184,21 @@ int leds_init() {
     if (ret < 0) {
         return 0;
     }
+    gpio0->DIRSET = 1<<r0_pin;
+    gpio0->DIRSET = 1<<g0_pin;
+    gpio0->DIRSET = 1<<b0_pin;
+    init_isr_data();
+    rgb_t initial_frame_rgb = {
+        .r = 0b00000001,
+        .g = 0b00000000,
+        .b = 0b00000000,
+    };
+    gpio_frame_t initial_frame_gpio = {0};
+    calc_gpio_frame_from_rgb(initial_frame_rgb, &initial_frame_gpio);
+    enqueue_frame(&initial_frame_gpio);
     nrfx_timer_config_t timer_1_conf = NRFX_TIMER_DEFAULT_CONFIG(1000000);
     timer_1_conf.bit_width = NRF_TIMER_BIT_WIDTH_32;
-    LOG_INF("about to use timer");
+    //printk("about to use timer\n");
     k_msleep(1);
     ret = nrfx_timer_init(&timer_1, &timer_1_conf, (void*)timer_1_isr);
     if (ret != NRFX_SUCCESS) {
@@ -126,212 +218,196 @@ int leds_init() {
     return 0;
 
 }
+*/
 
+#include <hal/nrf_gpio.h>
+#include <hal/nrf_power.h>
 
-
-#define DEVICE_NAME CONFIG_BT_DEVICE_NAME
-#define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
-
-static const struct bt_data advertisement[] = {
-    BT_DATA_BYTES(BT_DATA_FLAGS, (
-                BT_LE_AD_NO_BREDR |
-                BT_LE_AD_GENERAL)),
-    BT_DATA(BT_DATA_NAME_COMPLETE, DEVICE_NAME, DEVICE_NAME_LEN),
-};
-static unsigned char url_data[] = {0x17, '/', '/', 's', 't', 'a', 'r', '-', 't', 'e', 'k', '.', 'c', 'o', 'm', '.', 'a', 'u'};
-static const struct bt_data scan_response[] = {
-    BT_DATA(BT_DATA_URI, url_data, sizeof(url_data))
-};
-
-
-static const struct bt_le_adv_param adv_param[] = 
-    BT_LE_ADV_PARAM(
-        (BT_LE_ADV_OPT_CONN | BT_LE_ADV_OPT_USE_IDENTITY),
-        800,
-        801,
-        NULL
-        );
-
-static void advertising_start(void) {
-    LOG_INF("starting BT advertisement...");
-    int err = bt_le_adv_start(
-            adv_param, 
-            advertisement, 
-            ARRAY_SIZE(advertisement), 
-            scan_response, 
-            ARRAY_SIZE(scan_response)
-            );
-    if (err) {
-        LOG_ERR("advertising failed to start. err: %d", err);
-        return;
-    }
-    LOG_INF("advertising started");
-    return;
-}
-
-struct bt_conn *active_connection = NULL;
-static void connected_cb(struct bt_conn *conn, uint8_t err) {
-    if (err) {
-        LOG_ERR("bluetooth failed to connect. err: %d", err);
-        return;
-    }
-    LOG_INF("bluetooth connected");
-    active_connection = bt_conn_ref(conn);
-}
-static void le_param_updated_cb(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout) {
-    long connection_interval = interval*1.25;         // in ms
-    uint16_t supervision_timeout = timeout*10;          // in ms
-    LOG_INF("Connection parameters updated: interval %ld ms, latency %d intervals, timeout %d ms", connection_interval, latency, supervision_timeout);
-}
-static void disconnected_cb(struct bt_conn *conn, uint8_t reason) {
-    LOG_INF("bluetooth disconnected. reason: %d", reason);
-    bt_conn_unref(active_connection);
-}
-bool isAdvertising = false;
-static void recycled_cb(void) {
-    LOG_INF("connection object now available from previous conneciton. Disconnection is complete");
-    isAdvertising = false;
-}
-BT_CONN_CB_DEFINE(conn_callbacks) = {
-    .connected = connected_cb,
-    .disconnected = disconnected_cb,
-    .recycled = recycled_cb,
-    .le_param_updated = le_param_updated_cb,
-};
-
-static ssize_t led_val_changed_cb(
-        struct bt_conn *conn, 
-        const struct bt_gatt_attr *attr, 
-        const void *buf, uint16_t len, 
-        uint16_t offset, 
-        uint8_t flags) {
-    if (len != 3) {
-        LOG_ERR("attr write, incorrect len: %d", len);
-        return BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN);
-    }
-    if (offset != 0) {
-        LOG_ERR("attr write, incorrect offset: %d", offset);
-        return BT_GATT_ERR(BT_ATT_ERR_INVALID_OFFSET);
-    }
-    //set val
-    uint8_t *ptr = (uint8_t *)buf;
-    uint8_t new_r0 = ptr[0];
-    uint8_t new_g0 = ptr[1];
-    uint8_t new_b0 = ptr[2];
-    LOG_INF("setting r0: %d, g0: %d, b0: %d", new_r0, new_g0, new_b0);
-    r0 = new_r0;
-    g0 = new_g0;
-    b0 = new_b0;
-    return len;
-}
-
-#define BT_UUID_MYSERVICE_VAL \
-    BT_UUID_128_ENCODE(0x00001523, 0, 0, 0, 0)
-#define BT_UUID_MYSERVICE BT_UUID_DECLARE_128(BT_UUID_MYSERVICE_VAL)
-
-#define BT_UUID_MYSERVICE_LED_VAL \
-    BT_UUID_128_ENCODE(0x00001524, 0, 0, 0, 0)
-#define BT_UUID_MYSERVICE_LED BT_UUID_DECLARE_128(BT_UUID_MYSERVICE_LED_VAL)
-
-BT_GATT_SERVICE_DEFINE(my_bt_service,
-        BT_GATT_PRIMARY_SERVICE(BT_UUID_MYSERVICE),
-        BT_GATT_CHARACTERISTIC(BT_UUID_MYSERVICE_LED, 
-            BT_GATT_CHRC_WRITE, 
-            BT_GATT_PERM_WRITE, 
-            NULL, 
-            led_val_changed_cb, 
-            NULL
-            ),
-        );
-
-static struct fs_littlefs littlefs_data;
-static struct fs_mount_t lfs_mount_config = {
-    .type = FS_LITTLEFS,
-    .mnt_point = "/lfs",
-    .fs_data = &littlefs_data,
-    .storage_dev = (void *)FLASH_AREA_ID(littlefs_storage),
-};
-
-void format_littlefs_partition(void) {
-    const struct flash_area *fa;
-    int rc = flash_area_open(FLASH_AREA_ID(littlefs_storage), &fa);
-    if (rc < 0) {
-        printk("Failed to open partition for erase: %d\n", rc);
-        return;
-    }
-
-    rc = flash_area_erase(fa, 0, fa->fa_size);
-    if (rc < 0) {
-        printk("Partition erase failed: %d\n", rc);
-    } else {
-        printk("Partition erased (formatted) successfully\n");
-    }
-
-    flash_area_close(fa);
-}
-
-int init_lfs(void)
+static void gpio_shutdown_all(void)
 {
-    //uncomment this before deployment and test in place
-    //to ensure that formatting will not cause a stack overflow
-    //
-    //format_littlefs_partition(); 
-
-    int rc = fs_mount(&lfs_mount_config);
-    if (rc < 0) {
-        LOG_ERR("LittleFS mount failed: %d\n", rc);
-        return rc;
+    for (int pin = 0; pin < 32; pin++) {
+        nrf_gpio_cfg(
+            pin,
+            NRF_GPIO_PIN_DIR_INPUT,
+            NRF_GPIO_PIN_INPUT_DISCONNECT,
+            NRF_GPIO_PIN_NOPULL,
+            NRF_GPIO_PIN_S0S1,
+            NRF_GPIO_PIN_NOSENSE
+        );
     }
-
-    LOG_INF("LittleFS mounted at /lfs\n");
-    return 0;
 }
 
-int write_r0_to_file() {
-    struct fs_file_t file;
-    int ret = 0;
-    fs_file_t_init(&file);
-    char path[] = "/lfs/led.txt";
+static void disable_all_ram_retention(void)
+{
+    /* This uses the generic HAL interface. Exact block count and mask depend
+     * on the specific SoC (nRF52805 has fewer blocks than 52840, etc.).
+     * Conceptually:
+     *  - block index: which RAM block
+     *  - section_mask: which sections in that block to power off/disable retention
+     */
 
-    ret = fs_open(&file, path, (FS_O_WRITE|FS_O_CREATE));
-    if (ret < 0) {
-        LOG_ERR("failed to write %s", path);
-        return ret;
+    for (uint8_t block = 0; block < 8; block++) {
+        uint32_t section_mask = 0xFFFFFFFFu;  // "all sections in this block"
+        nrf_power_rampower_mask_off(NRF_POWER, block, section_mask);
     }
-    static const ssize_t bytes_len = 1;
-    uint8_t bytes_to_write[bytes_len];
-    bytes_to_write[0] = 0;
-    fs_write(&file, bytes_to_write, bytes_len);
-    fs_close(&file);
-    LOG_INF("wrote %s", path);
-    r0 = bytes_to_write[0];
-    return 0;
-
-}
-int read_r0_from_file() {
-    struct fs_file_t file;
-    int ret = 0;
-    fs_file_t_init(&file);
-    char path[] = "/lfs/led.txt";
-
-    ret = fs_open(&file, path, FS_O_READ);
-    if (ret < 0) {
-        LOG_ERR("failed to read led file, writing new led file...");
-        ret = write_r0_to_file();
-        return ret;
-    }
-    uint8_t buffer;
-    ssize_t bytes_read = fs_read(&file, &buffer, 1);
-    fs_close(&file);
-    LOG_INF("read %d bytes from %s", bytes_read, path);
-    r0 = buffer;
-    LOG_INF("setting r0 to %d", r0);
-    return 0;
-
 }
 
 
+const struct device *uart = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
+
+static void disable_unused_ram(void)
+{
+    // For a 3-block RAM system (modify based on map file):
+    // Turn off RAM blocks 1 and 2 (example only!)
+    //printk("disabling unused ram\n");
+    /*
+    //the blocks 0 and 1 are used to some extent, weird behaviour happens with turning off num 1
+    NRF_POWER->RAM[1].POWERCLR = (POWER_RAM_POWER_S0POWER_Msk |
+                                  POWER_RAM_POWER_S1POWER_Msk);
+                                  */
+    NRF_POWER->RAM[2].POWERCLR = (POWER_RAM_POWER_S0POWER_Msk |
+                                  POWER_RAM_POWER_S1POWER_Msk);
+}
+
+void turn_off_peripherals() {
+    //pm_device_action_run(DEVICE_DT_GET(DT_NODELABEL(spi0)), PM_DEVICE_ACTION_SUSPEND);
+    //pm_device_action_run(DEVICE_DT_GET(DT_NODELABEL(twi0)), PM_DEVICE_ACTION_SUSPEND);
+    //pm_device_action_run(DEVICE_DT_GET(DT_NODELABEL(adc)), PM_DEVICE_ACTION_SUSPEND);
+    //pm_device_action_run(DEVICE_DT_GET(DT_NODELABEL(gpiote)), PM_DEVICE_ACTION_SUSPEND);
+}
+#define RTC NRF_RTC1
+#define NVIC_RTC RTC1_IRQn
+#define RTC_IRQ_event_compare_num 3
+//void RTC1_IRQHandler(void) {
+void rtc1_isr(void) {
+    //acknowledge interrupt
+    if (RTC->EVENTS_COMPARE[RTC_IRQ_event_compare_num])
+        RTC->EVENTS_COMPARE[RTC_IRQ_event_compare_num] = 0;
+    RTC->TASKS_CLEAR = 1;
+    RTC->CC[3] = 128;
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTSET = (1<<debug_pin); //debug
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+    gpio0->OUTCLR = (1<<debug_pin);
+
+}
+uint32_t cycle_a[4] = {128, 129, 131, 135};
+uint32_t cycle_b[4] = {64, 72, 88, 120};
+void rtc_init() {
+    NRF_CLOCK->LFCLKSRC = CLOCK_LFCLKSRC_SRC_RC;
+    NRF_CLOCK->EVENTS_LFCLKSTARTED = 0;
+    NRF_CLOCK->TASKS_LFCLKSTART = 1;
+        while (!NRF_CLOCK->EVENTS_LFCLKSTARTED);
+
+    //printk("starting RTC\n");
+    RTC->PRESCALER = 0; //32khz
+    //set interrupt on compare 3
+    RTC->EVTENSET = RTC_EVTENSET_COMPARE3_Msk;
+    RTC->INTENSET = RTC_INTENSET_COMPARE3_Msk;
+
+    //enable interrupt
+    NVIC_SetPriority(NVIC_RTC, 6);
+    NVIC_ClearPendingIRQ(NVIC_RTC);
+    NVIC_EnableIRQ(NVIC_RTC);
+    IRQ_CONNECT(RTC1_IRQn, 5, rtc1_isr, NULL, 0);
+
+    //set initial state
+    //set clearing of rtc timer on rtc compare 3
+    //NRF_PPI->CH[0].EEP = (uint32_t)&RTC->EVENTS_COMPARE[RTC_IRQ_event_compare_num];
+    //NRF_PPI->CH[0].TEP = (uint32_t)&RTC->TASKS_CLEAR;
+    for(int i = 0; i < 4; i++)
+        RTC->CC[i] = cycle_a[i];
+
+    //start the counter
+    RTC->TASKS_CLEAR = 1;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTSET = 1<<debug_pin;
+    gpio0->OUTSET = 1<<debug_pin;
+    gpio0->OUTSET = 1<<debug_pin;
+    gpio0->OUTSET = 1<<debug_pin;
+    gpio0->OUTSET = 1<<debug_pin;
+    gpio0->OUTSET = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    RTC->TASKS_START = 1;
+    //printk("counter: %d\n", RTC->COUNTER);
+    for(int i = 0; i < 8; i++) {
+        //printk(".");
+    }
+    //printk("counter: %d\n", RTC->COUNTER);
+    //printk("rtc_fin\n");
+
+}
+#include <hal/nrf_clock.h>
 int main(void) {
+    //printk("hello!\n");
+
+    gpio0->DIRSET = 1<<debug_pin;
+    gpio0->OUTCLR = 1<<debug_pin;
+    rtc_init();
+    //printk("shutting down peripherals for sleep");
+    //bt_enable(NULL);
+    //bt_disable();
+    //leds_init();
+    //disable_unused_ram();
+    //turn_off_peripherals();
+    
+    if (nrf_clock_hf_is_running(NRF_CLOCK, NRF_CLOCK_HFCLK_HIGH_ACCURACY))
+    {
+        //printk("hfclk high acc is running");
+        // something is still requesting HFCLK
+    }
+    else {
+        //printk("hfclk high acc was disabled");
+    }
+    if (nrf_clock_hf_is_running(NRF_CLOCK, NRF_CLOCK_HFCLK_LOW_ACCURACY))
+    {
+        //printk("hfclk low acc is running");
+        // something is still requesting HFCLK
+    }
+    else {
+        //printk("hfclk low acc was disabled");
+    }
+    //printk("sleeping now");
+    nrfx_timer_disable(&timer_1);//required to go into low power
+    //gpio_shutdown_all();//required to go into low power
+    //disable_uart_peripheral();
+    while(1) {
+        __WFI();
+    }
+    //k_msleep(100);
+    //hwinfo_clear_reset_cause();
+    //disable_all_ram_retention();
+    //nrf_power_system_off(NRF_POWER);
+    //sys_poweroff();
+    return 0;
+}
+
+void unused() {
+    /*
     init_lfs();
     read_r0_from_file();
     bt_addr_le_t addr;
@@ -343,7 +419,7 @@ int main(void) {
     if (err) {
         LOG_ERR("Bluetooth init failed (err %d)", err);
     }
-    LOG_INF("Bluetooth initialized");
+    //printk("Bluetooth initialized");
     leds_init();
     while (1) {
         if (!isAdvertising) {
@@ -352,6 +428,6 @@ int main(void) {
         }
         k_msleep(100);
     }
-    return 0;
+    */
 
 }
