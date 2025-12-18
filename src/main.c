@@ -1,8 +1,6 @@
-#include "hal/nrf_timer.h"
-#include "nrf52805_bitfields.h"
-#include <stdio.h>
+#include <nrf52805_bitfields.h>
 #include <nrfx_timer.h>
-#include <hal/nrf_gpio.h>
+#include <nrf_gpio.h>
 
 //to ensure //printk or logging actually sends data to uart, ensure uart peripheral has correct pinout in board definitions
 //board definitions are in the zephyr folder in ncs
@@ -18,7 +16,8 @@ const nrfx_timer_t timer_1 = NRFX_TIMER_INSTANCE(1);
 uint32_t r0_pin = 20;
 uint32_t g0_pin = 14;
 uint32_t b0_pin = 5;
-uint32_t debug_pin = 4;
+#define DEBUG_PIN 20
+uint32_t debug_pin = 20;
 
 NRF_GPIO_Type *gpio0 = (NRF_GPIO_Type *)(0x50000000); //register address of gpio port
 //goal-> do no work in isr
@@ -82,30 +81,6 @@ void debug_isr_output_byte(uint8_t byte) {
 
 }
 
-/*
-void timer_1_isr(struct k_timer *timer_id) {
-    isr_data.plane_tick_count++;
-    if (isr_data.plane_tick_count < isr_data.plane_tick_alarm)
-        return;
-    isr_data.plane_tick_count = 0;
-    isr_data.plane_index++;
-    if (isr_data.plane_index >= COLOR_DEPTH) {
-        isr_data.plane_index = 0;
-        //move to next frame if available
-        if (isr_data.num_frame_ready) {
-            isr_data.num_frame_ready--;
-            isr_data.display_frame_index++;
-            if (isr_data.display_frame_index >= FRAME_DATA_QUEUE_BUFFER_SIZE)
-                isr_data.display_frame_index = 0;
-        }
-    }
-    isr_data.plane_tick_alarm = 1<<((COLOR_DEPTH-1)-isr_data.plane_index); //most significant plane first
-
-    gpio_plane_t *plane = &(isr_data.frame_data_queue_buffer[isr_data.display_frame_index].planes[isr_data.plane_index]);
-    gpio0->OUTCLR = plane->bits_clear;
-    gpio0->OUTSET = plane->bits_set;
-}
-*/
 
 
 //returns 0 on successful enqueue
@@ -155,74 +130,6 @@ int calc_gpio_frame_from_rgb(rgb_t rgb, gpio_frame_t *frame_buffer) {
 
 
 
-
-/*
-int leds_init() {
-    //printk("entry\n");
-    //printk("r0 gpio: %p, pin %d\n", gpio0, r0_pin);
-    //printk("g0 gpio: %p, pin %d\n", gpio0, g0_pin);
-    //printk("b0 gpio: %p, pin %d\n", gpio0, b0_pin);
-    int ret;
-    if (!gpio_is_ready_dt(&led_0)) {
-        return 0;
-    }
-    ret = gpio_pin_configure_dt(&led_0, GPIO_OUTPUT_ACTIVE);
-    if (ret < 0) {
-        return 0;
-    }
-    if (!gpio_is_ready_dt(&led_1)) {
-        return 0;
-    }
-    ret = gpio_pin_configure_dt(&led_1, GPIO_OUTPUT_ACTIVE);
-    if (ret < 0) {
-        return 0;
-    }
-    if (!gpio_is_ready_dt(&led_2)) {
-        return 0;
-    }
-    ret = gpio_pin_configure_dt(&led_2, GPIO_OUTPUT_ACTIVE);
-    if (ret < 0) {
-        return 0;
-    }
-    gpio0->DIRSET = 1<<r0_pin;
-    gpio0->DIRSET = 1<<g0_pin;
-    gpio0->DIRSET = 1<<b0_pin;
-    init_isr_data();
-    rgb_t initial_frame_rgb = {
-        .r = 0b00000001,
-        .g = 0b00000000,
-        .b = 0b00000000,
-    };
-    gpio_frame_t initial_frame_gpio = {0};
-    calc_gpio_frame_from_rgb(initial_frame_rgb, &initial_frame_gpio);
-    enqueue_frame(&initial_frame_gpio);
-    nrfx_timer_config_t timer_1_conf = NRFX_TIMER_DEFAULT_CONFIG(1000000);
-    timer_1_conf.bit_width = NRF_TIMER_BIT_WIDTH_32;
-    //printk("about to use timer\n");
-    k_msleep(1);
-    ret = nrfx_timer_init(&timer_1, &timer_1_conf, (void*)timer_1_isr);
-    if (ret != NRFX_SUCCESS) {
-        LOG_ERR("error initialising timer 1: %d", ret);
-    }
-    IRQ_DIRECT_CONNECT(TIMER1_IRQn, 4, nrfx_timer_1_irq_handler, 0);
-    irq_enable(TIMER1_IRQn);
-    uint32_t time_ticks = nrfx_timer_us_to_ticks(&timer_1, 32);
-    nrfx_timer_extended_compare(
-            &timer_1, 
-            NRF_TIMER_CC_CHANNEL0, 
-            time_ticks, 
-            NRF_TIMER_SHORT_COMPARE0_CLEAR_MASK, 
-            true
-            );
-    nrfx_timer_enable(&timer_1);
-    return 0;
-
-}
-*/
-
-#include <hal/nrf_gpio.h>
-#include <hal/nrf_power.h>
-
 static void gpio_shutdown_all(void)
 {
     for (int pin = 0; pin < 32; pin++) {
@@ -237,44 +144,6 @@ static void gpio_shutdown_all(void)
     }
 }
 
-static void disable_all_ram_retention(void)
-{
-    /* This uses the generic HAL interface. Exact block count and mask depend
-     * on the specific SoC (nRF52805 has fewer blocks than 52840, etc.).
-     * Conceptually:
-     *  - block index: which RAM block
-     *  - section_mask: which sections in that block to power off/disable retention
-     */
-
-    for (uint8_t block = 0; block < 8; block++) {
-        uint32_t section_mask = 0xFFFFFFFFu;  // "all sections in this block"
-        nrf_power_rampower_mask_off(NRF_POWER, block, section_mask);
-    }
-}
-
-
-const struct device *uart = DEVICE_DT_GET(DT_CHOSEN(zephyr_console));
-
-static void disable_unused_ram(void)
-{
-    // For a 3-block RAM system (modify based on map file):
-    // Turn off RAM blocks 1 and 2 (example only!)
-    //printk("disabling unused ram\n");
-    /*
-    //the blocks 0 and 1 are used to some extent, weird behaviour happens with turning off num 1
-    NRF_POWER->RAM[1].POWERCLR = (POWER_RAM_POWER_S0POWER_Msk |
-                                  POWER_RAM_POWER_S1POWER_Msk);
-                                  */
-    NRF_POWER->RAM[2].POWERCLR = (POWER_RAM_POWER_S0POWER_Msk |
-                                  POWER_RAM_POWER_S1POWER_Msk);
-}
-
-void turn_off_peripherals() {
-    //pm_device_action_run(DEVICE_DT_GET(DT_NODELABEL(spi0)), PM_DEVICE_ACTION_SUSPEND);
-    //pm_device_action_run(DEVICE_DT_GET(DT_NODELABEL(twi0)), PM_DEVICE_ACTION_SUSPEND);
-    //pm_device_action_run(DEVICE_DT_GET(DT_NODELABEL(adc)), PM_DEVICE_ACTION_SUSPEND);
-    //pm_device_action_run(DEVICE_DT_GET(DT_NODELABEL(gpiote)), PM_DEVICE_ACTION_SUSPEND);
-}
 #define RTC NRF_RTC1
 #define NVIC_RTC RTC1_IRQn
 #define RTC_IRQ_event_compare_num 3
@@ -323,7 +192,6 @@ void rtc_init() {
     NVIC_SetPriority(NVIC_RTC, 6);
     NVIC_ClearPendingIRQ(NVIC_RTC);
     NVIC_EnableIRQ(NVIC_RTC);
-    IRQ_CONNECT(RTC1_IRQn, 5, rtc1_isr, NULL, 0);
 
     //set initial state
     //set clearing of rtc timer on rtc compare 3
@@ -353,81 +221,86 @@ void rtc_init() {
     gpio0->OUTCLR = 1<<debug_pin;
     gpio0->OUTCLR = 1<<debug_pin;
     RTC->TASKS_START = 1;
-    //printk("counter: %d\n", RTC->COUNTER);
-    for(int i = 0; i < 8; i++) {
-        //printk(".");
-    }
-    //printk("counter: %d\n", RTC->COUNTER);
-    //printk("rtc_fin\n");
+}
+void SystemInit(void) {
 
 }
-#include <hal/nrf_clock.h>
-int main(void) {
-    //printk("hello!\n");
+void debug_pulse(int n) {
+    for(int i = 0; i < n; i++) {
+        gpio0->OUTSET = 1<<debug_pin;
+        gpio0->OUTSET = 1<<debug_pin;
+        gpio0->OUTSET = 1<<debug_pin;
+        gpio0->OUTSET = 1<<debug_pin;
+        gpio0->OUTSET = 1<<debug_pin;
+        gpio0->OUTSET = 1<<debug_pin;
+        gpio0->OUTCLR = 1<<debug_pin;
+        gpio0->OUTCLR = 1<<debug_pin;
+        gpio0->OUTCLR = 1<<debug_pin;
+        gpio0->OUTCLR = 1<<debug_pin;
+        gpio0->OUTCLR = 1<<debug_pin;
+        gpio0->OUTCLR = 1<<debug_pin;
+    }
+}
 
-    gpio0->DIRSET = 1<<debug_pin;
+void debug_byte(uint32_t byte) {
+    debug_pulse(1);
+    for(int i = 31; i >= 0; i--) {
+        uint32_t bit = (byte>>i)&1;
+        if (bit) {
+            gpio0->OUTSET = 1<<debug_pin;
+            gpio0->OUTSET = 1<<debug_pin;
+            gpio0->OUTSET = 1<<debug_pin;
+            gpio0->OUTSET = 1<<debug_pin;
+            gpio0->OUTSET = 1<<debug_pin;
+            gpio0->OUTSET = 1<<debug_pin;
+        }
+        else {
+            gpio0->OUTCLR = 1<<debug_pin;
+            gpio0->OUTCLR = 1<<debug_pin;
+            gpio0->OUTCLR = 1<<debug_pin;
+            gpio0->OUTCLR = 1<<debug_pin;
+            gpio0->OUTCLR = 1<<debug_pin;
+            gpio0->OUTCLR = 1<<debug_pin;
+        }
+
+    }
+    debug_pulse(1);
+}
+#define PSELRESET_MASK 21
+int main(void) {
+    nrf_gpio_cfg(
+        debug_pin,
+        NRF_GPIO_PIN_DIR_OUTPUT,
+        NRF_GPIO_PIN_INPUT_DISCONNECT,
+        NRF_GPIO_PIN_NOPULL,
+        NRF_GPIO_PIN_S0S1,
+        NRF_GPIO_PIN_NOSENSE
+    );
+
+    nrf_gpio_pin_clear(debug_pin);
+    gpio0->PIN_CNF[debug_pin] = 
+        (GPIO_PIN_CNF_DIR_Output << GPIO_PIN_CNF_DIR_Pos) |
+        (GPIO_PIN_CNF_INPUT_Disconnect << GPIO_PIN_CNF_INPUT_Pos) |
+        (GPIO_PIN_CNF_PULL_Disabled << GPIO_PIN_CNF_PULL_Pos) |
+        (GPIO_PIN_CNF_DRIVE_S0S1 << GPIO_PIN_CNF_DRIVE_Pos) |
+        (GPIO_PIN_CNF_SENSE_Disabled << GPIO_PIN_CNF_SENSE_Pos);
+
     gpio0->OUTCLR = 1<<debug_pin;
-    rtc_init();
-    //printk("shutting down peripherals for sleep");
-    //bt_enable(NULL);
-    //bt_disable();
-    //leds_init();
-    //disable_unused_ram();
-    //turn_off_peripherals();
+    uint32_t reset_reason = NRF_POWER->RESETREAS;
+    debug_byte(reset_reason);
+    debug_byte(0);
+    debug_byte(PSELRESET_MASK);
+    debug_byte(0);
+    debug_byte(NRF_UICR->PSELRESET[0]);
+    debug_byte(0);
+    debug_byte(NRF_UICR->PSELRESET[1]);
     
-    if (nrf_clock_hf_is_running(NRF_CLOCK, NRF_CLOCK_HFCLK_HIGH_ACCURACY))
-    {
-        //printk("hfclk high acc is running");
-        // something is still requesting HFCLK
-    }
-    else {
-        //printk("hfclk high acc was disabled");
-    }
-    if (nrf_clock_hf_is_running(NRF_CLOCK, NRF_CLOCK_HFCLK_LOW_ACCURACY))
-    {
-        //printk("hfclk low acc is running");
-        // something is still requesting HFCLK
-    }
-    else {
-        //printk("hfclk low acc was disabled");
-    }
-    //printk("sleeping now");
-    nrfx_timer_disable(&timer_1);//required to go into low power
+    //rtc_init();
+    //nrfx_timer_disable(&timer_1);//required to go into low power
     //gpio_shutdown_all();//required to go into low power
     //disable_uart_peripheral();
     while(1) {
-        __WFI();
+        __WFE();
     }
-    //k_msleep(100);
-    //hwinfo_clear_reset_cause();
-    //disable_all_ram_retention();
-    //nrf_power_system_off(NRF_POWER);
-    //sys_poweroff();
     return 0;
-}
-
-void unused() {
-    /*
-    init_lfs();
-    read_r0_from_file();
-    bt_addr_le_t addr;
-    int err = bt_id_create(&addr, NULL);
-    if (err) {
-        LOG_ERR("failed to create new bt id. err: %d", err);
-    }
-    err = bt_enable(NULL);
-    if (err) {
-        LOG_ERR("Bluetooth init failed (err %d)", err);
-    }
-    //printk("Bluetooth initialized");
-    leds_init();
-    while (1) {
-        if (!isAdvertising) {
-            isAdvertising = true;
-            advertising_start();
-        }
-        k_msleep(100);
-    }
-    */
-
 }
